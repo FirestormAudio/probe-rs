@@ -162,6 +162,8 @@ impl Cli {
             Subcommand::Erase(cmd) => cmd.run(client).await,
             Subcommand::Trace(cmd) => cmd.run(&mut registry, &lister),
             Subcommand::Itm(cmd) => cmd.run(&mut registry, &lister),
+            Subcommand::ReadTrace(cmd) => cmd.run(&mut registry, &lister),
+            Subcommand::Pmu(cmd) => cmd.run(&mut registry, &lister),
             Subcommand::Chip(cmd) => cmd.run(client).await,
             Subcommand::Benchmark(cmd) => cmd.run(&mut registry, &lister),
             Subcommand::Profile(cmd) => cmd.run(&mut registry, &lister),
@@ -215,6 +217,12 @@ enum Subcommand {
     /// Configure and monitor ITM trace packets from the target.
     #[clap(name = "itm")]
     Itm(cmd::itm::Cmd),
+    /// Drain PTM instruction trace from the ETF circular buffer.
+    #[clap(name = "read-trace")]
+    ReadTrace(cmd::read_trace::Cmd),
+    /// Measure performance counters on an ARM Cortex-A target.
+    #[clap(name = "pmu")]
+    Pmu(cmd::pmu::Cmd),
     Chip(cmd::chip::Cmd),
     /// Measure the throughput of the selected debug probe
     Benchmark(cmd::benchmark::Cmd),
