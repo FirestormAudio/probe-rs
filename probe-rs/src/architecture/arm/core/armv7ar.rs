@@ -435,6 +435,15 @@ impl<'probe> Armv7ar<'probe> {
 
                         self.execute_instruction_with_input(instruction, val.try_into()?)?;
 
+                        // Let the sequence clear stale CPU state. It may clobber r0.
+                        let pc: u32 = val.try_into()?;
+                        self.sequence.pre_run_writeback(
+                            &mut *self.memory,
+                            self.base_address,
+                            pc,
+                        )?;
+                        self.execute_instruction_with_input(instruction, pc)?;
+
                         // Use `mov pc, r0` rather than `bx r0` because the `bx` instruction is
                         // `UNPREDICTABLE` in the debug state (ARM Architecture Reference Manual,
                         // ARMv7-A and ARMv7-R edition, C5.3: "Executing instructions in Debug state").

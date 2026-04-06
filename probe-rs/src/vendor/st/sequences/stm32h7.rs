@@ -263,7 +263,7 @@ impl ArmDebugSequence for Stm32h7 {
         cstf.unlock()?;
         match sink {
             TraceSink::Swo(_) => cstf.enable_port(0b00)?,
-            TraceSink::Tpiu(_) | TraceSink::TraceMemory => cstf.enable_port(0b10)?,
+            TraceSink::Tpiu(_) | TraceSink::TraceMemory(_) => cstf.enable_port(0b10)?,
         }
 
         if self.swtf {
