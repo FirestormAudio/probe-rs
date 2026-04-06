@@ -411,7 +411,10 @@ impl<'probe> Armv7ar<'probe> {
 
     /// Sync any updated registers back to the core
     fn writeback_registers(&mut self) -> Result<(), Error> {
-        let writeback_iter = (17u16..=48).chain(15u16..=16).chain(0u16..=14);
+        // Writing CPSR in Debug state makes the restart address UNKNOWN, so the PC must be written
+        // after CPSR (ARM DDI 0406C, C5.3). r0 is scratch for the others, so r0-r14 come last.
+        let writeback_iter = (17u16..=48).chain([16u16, 15u16]).chain(0u16..=14);
+        let mut needs_isb = false;
 
         for i in writeback_iter {
             if let Some((val, writeback)) = self.state.register_cache[i as usize]
@@ -424,6 +427,9 @@ impl<'probe> Armv7ar<'probe> {
                         self.execute_instruction_with_input(instruction, val.try_into()?)?;
                     }
                     15 => {
+                        // r0 is scratch below, make sure it is restored by the r0-r14 writeback.
+                        self.prepare_r0_for_clobber()?;
+
                         // Move val to r0
                         let instruction = build_mrc(14, 0, 0, 0, 5, 0);
 
@@ -436,9 +442,16 @@ impl<'probe> Armv7ar<'probe> {
                         self.execute_instruction(instruction)?;
                     }
                     16 => {
+                        self.prepare_r0_for_clobber()?;
+
+                        // Move val to r0
+                        let instruction = build_mrc(14, 0, 0, 0, 5, 0);
+                        self.execute_instruction_with_input(instruction, val.try_into()?)?;
+
                         // msr cpsr_fsxc, r0
                         let instruction = build_msr(0);
-                        self.execute_instruction_with_input(instruction, val.try_into()?)?;
+                        self.execute_instruction(instruction)?;
+                        needs_isb = true;
                     }
                     17..=48 => {
                         // Move value to r0, r1
@@ -461,6 +474,12 @@ impl<'probe> Armv7ar<'probe> {
                     }
                 }
             }
+        }
+
+        if needs_isb {
+            // MCR p15, 0, r0, c7, c5, 4 (CP15ISB)
+            let instruction = build_mcr(15, 0, 0, 7, 5, 4);
+            self.execute_instruction(instruction)?;
         }
 
         self.reset_register_cache();
@@ -820,7 +839,7 @@ fn write_then_read_dbgdscr(
 }
 
 /// Execute a single instruction.
-fn execute_instruction(
+pub(crate) fn execute_instruction(
     memory: &mut dyn ArmMemoryInterface,
     base_address: u64,
     instruction: u32,
@@ -849,7 +868,7 @@ fn execute_instruction(
 
 /// Set the DBGDBGDTRRX register, which can be accessed with an
 /// `STC p14, c5, ..., #4` instruction.
-fn set_instruction_input(
+pub(crate) fn set_instruction_input(
     memory: &mut dyn ArmMemoryInterface,
     base_address: u64,
     value: u32,
@@ -967,8 +986,12 @@ impl CoreInterface for Armv7ar<'_> {
                 let instruction = build_mcr(14, 0, 0, 0, 5, 0);
                 let pra_plus_offset = self.execute_instruction_with_result(instruction)?;
 
-                // PC returned is PC + 8
-                Ok((pra_plus_offset - 8).into())
+                // The PC reads as the restart address + 8 in ARM state, and + 4 in Thumb state.
+                let offset = match self.instruction_set()? {
+                    InstructionSet::Thumb2 => 4,
+                    _ => 8,
+                };
+                Ok(pra_plus_offset.wrapping_sub(offset).into())
             }
             16 => {
                 // CPSR, must access via r0
