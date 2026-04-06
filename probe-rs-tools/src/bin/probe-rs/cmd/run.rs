@@ -249,6 +249,22 @@ pub(crate) struct MonitoringOptions {
     pub semihosting_file: Vec<String>,
 }
 
+impl MonitoringOptions {
+    /// Whether the user asked to scan for an RTT control block.
+    pub(crate) fn scan_requested(&self) -> bool {
+        !matches!(&self.scan_region, ScanRegion::Ranges(ranges) if ranges.is_empty())
+    }
+
+    /// Whether the user asked for no output beyond what the firmware itself provides.
+    pub(crate) fn output_is_default(&self) -> bool {
+        !self.scan_requested()
+            && !self.list_rtt
+            && self.rtt_up_channels.is_empty()
+            && self.target_output_file.is_empty()
+            && !self.always_print_stacktrace
+    }
+}
+
 impl Cmd {
     pub async fn run(self, client: RpcClient, utc_offset: UtcOffset) -> anyhow::Result<()> {
         // Detect run mode based on ELF file
@@ -277,12 +293,12 @@ impl Cmd {
             &self.path,
             format,
             self.download_options,
-            Some(rtt_client.handle()),
+            rtt_client.as_ref().map(|client| client.handle()),
             None,
         )
         .await?;
 
-        let output = TargetOutput::new(decoders, Some(rtt_client), &self.monitor_options).await?;
+        let output = TargetOutput::new(decoders, rtt_client, &self.monitor_options).await?;
 
         // Run firmware based on run mode
         if let RunMode::Test(elf_info) = run_mode {
