@@ -203,9 +203,7 @@ pub async fn monitor(
     let host_files = parse_semihosting_options(&monitor_options.semihosting_file)?;
 
     // Without anything to show, start the firmware and leave it running.
-    let quiet_run = output.rtt_handle().is_none()
-        && host_files.is_none()
-        && monitor_options.output_is_default();
+    let quiet_run = host_files.is_none() && monitor_options.output_is_default();
     if quiet_run {
         match mode {
             MonitorMode::Run(boot_info) => session.boot(boot_info, 0).await?,
