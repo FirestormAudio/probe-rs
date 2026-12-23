@@ -207,6 +207,14 @@ impl<'a> BankedAccess<'a> {
     }
 }
 
+// The CP15 barrier and maintenance operations, `MCR p15, 0, r0, c7, <CRm>, <opc2>`.
+pub(crate) const CP15_ISB: u32 = build_mcr(15, 0, 0, 7, 5, 4);
+pub(crate) const CP15_DSB: u32 = build_mcr(15, 0, 0, 7, 10, 4);
+/// Invalidate all instruction caches to the point of unification.
+pub(crate) const CP15_ICIALLU: u32 = build_mcr(15, 0, 0, 7, 5, 0);
+/// Invalidate all branch predictors.
+pub(crate) const CP15_BPIALL: u32 = build_mcr(15, 0, 0, 7, 5, 6);
+
 /// Errors for the ARMv7-A state machine
 #[derive(thiserror::Error, Debug)]
 pub enum Armv7arError {
@@ -411,8 +419,21 @@ impl<'probe> Armv7ar<'probe> {
 
     /// Sync any updated registers back to the core
     fn writeback_registers(&mut self) -> Result<(), Error> {
-        // Writing CPSR in Debug state makes the restart address UNKNOWN, so the PC must be written
-        // after CPSR (ARM DDI 0406C, C5.3). r0 is scratch for the others, so r0-r14 come last.
+        let is_dirty = |cache: &[Option<(RegisterValue, bool)>], reg: usize| {
+            matches!(cache[reg], Some((_, true)))
+        };
+
+        // Writing the CPSR in Debug state makes the restart address UNKNOWN (ARM DDI 0406C, C5.3),
+        // so it must be followed by a write to the PC. Both have to be read before the first of
+        // these writes.
+        let mut thumb = false;
+        if is_dirty(&self.state.register_cache, 15) || is_dirty(&self.state.register_cache, 16) {
+            let pc = self.read_core_reg(PC.id())?;
+            self.state.register_cache[15] = Some((pc, true));
+            thumb = self.instruction_set()? == InstructionSet::Thumb2;
+        }
+
+        // r0 and r1 are scratch for the others, so r0-r14 come last.
         let writeback_iter = (17u16..=48).chain([16u16, 15u16]).chain(0u16..=14);
         let mut needs_isb = false;
 
@@ -427,22 +448,12 @@ impl<'probe> Armv7ar<'probe> {
                         self.execute_instruction_with_input(instruction, val.try_into()?)?;
                     }
                     15 => {
-                        // r0 is scratch below, make sure it is restored by the r0-r14 writeback.
                         self.prepare_r0_for_clobber()?;
 
-                        // Move val to r0
-                        let instruction = build_mrc(14, 0, 0, 0, 5, 0);
-
-                        self.execute_instruction_with_input(instruction, val.try_into()?)?;
-
-                        // Let the sequence clear stale CPU state. It may clobber r0.
+                        // The PC write must match the instruction set that the CPSR selects, or it
+                        // is UNPREDICTABLE: bit 0 set for Thumb, word aligned for ARM.
                         let pc: u32 = val.try_into()?;
-                        self.sequence.pre_run_writeback(
-                            &mut *self.memory,
-                            self.base_address,
-                            pc,
-                        )?;
-                        self.execute_instruction_with_input(instruction, pc)?;
+                        self.set_r0(if thumb { pc | 1 } else { pc & !0b11 })?;
 
                         // Use `mov pc, r0` rather than `bx r0` because the `bx` instruction is
                         // `UNPREDICTABLE` in the debug state (ARM Architecture Reference Manual,
@@ -452,10 +463,7 @@ impl<'probe> Armv7ar<'probe> {
                     }
                     16 => {
                         self.prepare_r0_for_clobber()?;
-
-                        // Move val to r0
-                        let instruction = build_mrc(14, 0, 0, 0, 5, 0);
-                        self.execute_instruction_with_input(instruction, val.try_into()?)?;
+                        self.set_r0(val.try_into()?)?;
 
                         // msr cpsr_fsxc, r0
                         let instruction = build_msr(0);
@@ -463,6 +471,9 @@ impl<'probe> Armv7ar<'probe> {
                         needs_isb = true;
                     }
                     17..=48 => {
+                        self.prepare_for_clobber(0)?;
+                        self.prepare_for_clobber(1)?;
+
                         // Move value to r0, r1
                         let value: u64 = val.try_into()?;
                         let low_word = value as u32;
@@ -486,9 +497,7 @@ impl<'probe> Armv7ar<'probe> {
         }
 
         if needs_isb {
-            // MCR p15, 0, r0, c7, c5, 4 (CP15ISB)
-            let instruction = build_mcr(15, 0, 0, 7, 5, 4);
-            self.execute_instruction(instruction)?;
+            self.execute_instruction(CP15_ISB)?;
         }
 
         self.reset_register_cache();
@@ -511,6 +520,23 @@ impl<'probe> Armv7ar<'probe> {
             self.state.register_cache[reg] = Some((val.into(), true));
         }
 
+        Ok(())
+    }
+
+    /// Complete the memory accesses made in Debug state, and make the core see changed code.
+    ///
+    /// Leaving Debug state is neither a memory barrier nor a context synchronization, and the
+    /// debugger must keep the instruction side coherent (ARM DDI 0406C, C5.6 and C5.7). DBGDSCCR
+    /// already makes the data side write through.
+    fn synchronize_memory(&mut self) -> Result<(), Error> {
+        self.execute_instruction(CP15_DSB)?;
+        if self.state.memory_written {
+            self.execute_instruction(CP15_ICIALLU)?;
+            self.execute_instruction(CP15_BPIALL)?;
+            self.execute_instruction(CP15_DSB)?;
+            self.execute_instruction(CP15_ISB)?;
+            self.state.memory_written = false;
+        }
         Ok(())
     }
 
@@ -1098,6 +1124,10 @@ impl CoreInterface for Armv7ar<'_> {
                 Armv7arError::InvalidRegisterNumber(reg_num).into(),
             ));
         }
+        // How the PC reads depends on the instruction set, so read it before that may change.
+        if reg_num == 16 && self.common.status.is_halted() {
+            self.read_core_reg(PC.id())?;
+        }
         self.state.register_cache[reg_num as usize] = Some((value, true));
 
         Ok(())
@@ -1475,13 +1505,12 @@ impl Armv7ar<'_> {
             // Save r0 in case it was modified by semihosting result
             self.prepare_for_clobber(0)?;
 
-            // Read SPSR into r0: mrs r0, spsr
-            let mrs_spsr = build_mrs_spsr(0);
-            self.execute_instruction(mrs_spsr)?;
+            // Read SPSR: mrs r0, spsr
+            self.execute_instruction(build_mrs_spsr(0))?;
+            let spsr = self.execute_instruction_with_result(build_mcr(14, 0, 0, 0, 5, 0))?;
 
-            // Write r0 to CPSR: msr cpsr_fsxc, r0
-            let msr_cpsr = build_msr(0);
-            self.execute_instruction(msr_cpsr)?;
+            // The register writeback sets the CPSR before the PC
+            self.write_core_reg(XPSR.id(), spsr.into())?;
 
             // Set PC to LR (return address)
             self.write_core_reg(self.program_counter().into(), lr.into())?;
@@ -1495,8 +1524,18 @@ impl Armv7ar<'_> {
         // Clear cached semihosting command
         self.state.semihosting_command = None;
 
+        // In v7 Debug, the restart address is UNKNOWN unless the PC was written
+        // (ARM DDI 0406C, C5.3).
+        let pc = self.read_core_reg(PC.id())?;
+        self.write_core_reg(PC.id(), pc)?;
+
+        self.synchronize_memory()?;
+
         // set writeback values
         self.writeback_registers()?;
+
+        self.sequence
+            .prepare_core_resume(&mut *self.memory, self.base_address)?;
 
         // Disable ITRen before sending RRQ (per ARM C5.7)
         if self.itr_enabled {
@@ -1749,6 +1788,8 @@ impl MemoryInterface for Armv7ar<'_> {
             // Save r0
             core.prepare_r0_for_clobber()?;
 
+            core.state.memory_written = true;
+
             // Load r0 with the address to write to
             core.set_r0(address)?;
 
@@ -1825,6 +1866,7 @@ impl MemoryInterface for Armv7ar<'_> {
                 core.prepare_r0_for_clobber()?;
                 core.set_r0(valid_32bit_address(address)?)?;
 
+                core.state.memory_written = true;
                 let mut banked = core.banked_access()?;
 
                 // STC p14, c5, [r0], #4
@@ -2151,6 +2193,42 @@ mod test {
             dbgdscr.into(),
         );
         add_read_reg_expectations(probe, 0, value);
+    }
+
+    fn add_instruction_expectations(probe: &mut MockProbe, instruction: u32) {
+        let mut dbgdscr = Dbgdscr(0);
+        dbgdscr.set_instrcoml_l(true);
+        probe.expected_write(
+            Dbgitr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+            instruction,
+        );
+        probe.expected_read(
+            Dbgdscr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+            dbgdscr.into(),
+        );
+    }
+
+    /// Everything after the register writeback until the core runs.
+    fn add_restart_expectations(probe: &mut MockProbe) {
+        // Disable ITRen
+        let dbgdscr_address = Dbgdscr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap();
+        let mut dbgdscr = Dbgdscr(0);
+        dbgdscr.set_itren(true);
+        probe.expected_read(dbgdscr_address, dbgdscr.into());
+        dbgdscr.set_itren(false);
+        probe.expected_write(dbgdscr_address, dbgdscr.into());
+
+        // Write resume request
+        let mut dbgdrcr = Dbgdrcr(0);
+        dbgdrcr.set_rrq(true);
+        probe.expected_write(
+            Dbgdrcr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
+            dbgdrcr.into(),
+        );
+
+        // Wait for running, then read the status
+        add_status_expectations(probe, false);
+        add_status_expectations(probe, false);
     }
 
     fn add_idr_expectations(probe: &mut MockProbe, bp_count: u32) {
@@ -2597,8 +2675,9 @@ mod test {
         add_read_reg_expectations(&mut probe, 0, 0);
         add_read_fp_count_expectations(&mut probe);
 
-        // Read PC
+        // Read PC, which depends on the instruction set
         add_read_pc_expectations(&mut probe, REG_VALUE);
+        add_read_cpsr_expectations(&mut probe, 0);
 
         let mock_mem = Box::new(probe) as _;
 
@@ -2699,6 +2778,7 @@ mod test {
 
         // Read PC
         add_read_pc_expectations(&mut probe, REG_VALUE);
+        add_read_cpsr_expectations(&mut probe, 0);
 
         let mock_mem = Box::new(probe) as _;
 
@@ -2734,6 +2814,7 @@ mod test {
 
         // No breakpoint at the PC to step past
         add_read_pc_expectations(&mut probe, 0x2000);
+        add_read_cpsr_expectations(&mut probe, 0);
         add_idr_expectations(&mut probe, 1);
         probe.expected_read(
             Dbgbvr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
@@ -2744,35 +2825,14 @@ mod test {
             0,
         );
 
-        // Writeback r0
+        add_instruction_expectations(&mut probe, CP15_DSB);
+
+        // Writeback PC, then r0
+        add_set_r0_expectation(&mut probe, 0x2000);
+        add_instruction_expectations(&mut probe, build_mov(15, 0));
         add_set_r0_expectation(&mut probe, 0);
 
-        // Disable ITRen
-        let mut dbgdscr = Dbgdscr(0);
-        dbgdscr.set_itren(true);
-        probe.expected_read(
-            Dbgdscr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
-            dbgdscr.into(),
-        );
-        dbgdscr.set_itren(false);
-        probe.expected_write(
-            Dbgdscr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
-            dbgdscr.into(),
-        );
-
-        // Write resume request
-        let mut dbgdrcr = Dbgdrcr(0);
-        dbgdrcr.set_rrq(true);
-        probe.expected_write(
-            Dbgdrcr::get_mmio_address_from_base(TEST_BASE_ADDRESS).unwrap(),
-            dbgdrcr.into(),
-        );
-
-        // Wait for running
-        add_status_expectations(&mut probe, false);
-
-        // Read status
-        add_status_expectations(&mut probe, false);
+        add_restart_expectations(&mut probe);
 
         let mock_mem = Box::new(probe) as _;
 
@@ -2787,6 +2847,91 @@ mod test {
         .unwrap();
 
         armv7ar.run().unwrap();
+    }
+
+    /// A core that is halted, with r0 read as 0.
+    fn halted_probe() -> MockProbe {
+        let mut probe = MockProbe::new(TEST_BASE_ADDRESS);
+        add_status_expectations(&mut probe, true);
+        add_vector_catch_expectations(&mut probe);
+        add_enable_itr_expectations(&mut probe);
+        add_read_reg_expectations(&mut probe, 0, 0);
+        add_read_fp_count_expectations(&mut probe);
+        probe
+    }
+
+    /// The CPSR write makes the restart address UNKNOWN, so the PC comes after it, although only
+    /// the CPSR was changed. Bit 0 of the PC follows the new instruction set, and the offset the
+    /// PC was read with the old one.
+    #[test]
+    fn a_changed_cpsr_is_written_before_the_pc() {
+        const THUMB: u32 = 1 << 5;
+        let mut probe = halted_probe();
+        add_read_pc_expectations(&mut probe, 0x2000);
+        add_read_cpsr_expectations(&mut probe, 0x1D3);
+
+        add_instruction_expectations(&mut probe, CP15_DSB);
+        add_set_r0_expectation(&mut probe, 0x1D3 | THUMB);
+        add_instruction_expectations(&mut probe, build_msr(0));
+        add_set_r0_expectation(&mut probe, 0x2001);
+        add_instruction_expectations(&mut probe, build_mov(15, 0));
+        add_set_r0_expectation(&mut probe, 0);
+        add_instruction_expectations(&mut probe, CP15_ISB);
+        add_restart_expectations(&mut probe);
+
+        let mut state = CortexARState::new();
+        let mut common = CommonCoreState::for_test(CoreStatus::Unknown);
+        let mut armv7ar = Armv7ar::new(
+            Box::new(probe),
+            &mut state,
+            &mut common,
+            TEST_BASE_ADDRESS,
+            DefaultArmSequence::create(),
+            CoreType::Armv7a,
+        )
+        .unwrap();
+
+        armv7ar
+            .write_core_reg(XPSR.id(), (0x1D3 | THUMB).into())
+            .unwrap();
+        armv7ar.restart().unwrap();
+    }
+
+    /// Resuming from a semihosting call returns from the exception: to LR, in the state that the
+    /// SPSR holds. Here a Thumb caller, while the handler runs in ARM state.
+    #[test]
+    fn a_semihosting_resume_restores_the_callers_state() {
+        const CALLER: u32 = 0x1F | 1 << 5;
+        let mut probe = halted_probe();
+        add_read_reg_expectations(&mut probe, 14, 0x3002);
+        add_instruction_expectations(&mut probe, build_mrs_spsr(0));
+        add_read_reg_expectations(&mut probe, 0, CALLER);
+        add_read_pc_expectations(&mut probe, 0x8);
+        add_read_cpsr_expectations(&mut probe, 0x1D3);
+
+        add_instruction_expectations(&mut probe, CP15_DSB);
+        add_set_r0_expectation(&mut probe, CALLER);
+        add_instruction_expectations(&mut probe, build_msr(0));
+        add_set_r0_expectation(&mut probe, 0x3003);
+        add_instruction_expectations(&mut probe, build_mov(15, 0));
+        add_set_r0_expectation(&mut probe, 0);
+        add_instruction_expectations(&mut probe, CP15_ISB);
+        add_restart_expectations(&mut probe);
+
+        let mut state = CortexARState::new();
+        state.semihosting_command = Some(SemihostingCommand::ExitSuccess);
+        let mut common = CommonCoreState::for_test(CoreStatus::Unknown);
+        let mut armv7ar = Armv7ar::new(
+            Box::new(probe),
+            &mut state,
+            &mut common,
+            TEST_BASE_ADDRESS,
+            DefaultArmSequence::create(),
+            CoreType::Armv7a,
+        )
+        .unwrap();
+
+        armv7ar.restart().unwrap();
     }
 
     #[test]

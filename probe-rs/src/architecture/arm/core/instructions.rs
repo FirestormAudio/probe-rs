@@ -11,7 +11,7 @@ pub(crate) mod aarch32 {
     }
 
     /// Build a MCR instruction
-    pub(crate) fn build_mcr(
+    pub(crate) const fn build_mcr(
         coproc: u8,
         opcode1: u8,
         reg: u16,

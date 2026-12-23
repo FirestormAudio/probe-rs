@@ -241,6 +241,9 @@ pub struct CortexARState {
     // Enabled vector catches that use the Undefined Instruction vector catch
     pub(crate) catch_hardfault: bool,
     pub(crate) catch_hlt: bool,
+
+    // Whether memory was written since the core last ran
+    pub(crate) memory_written: bool,
 }
 
 impl CortexARState {
@@ -253,6 +256,7 @@ impl CortexARState {
             semihosting_command: None,
             catch_hardfault: false,
             catch_hlt: false,
+            memory_written: false,
         }
     }
 

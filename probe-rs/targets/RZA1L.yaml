@@ -1,28 +1,11 @@
-# Renesas RZ/A1L Group (R7S721010), RZ/A1LU (R7S721020), RZ/A1LC (R7S721030)
-# All are single-core Cortex-A9 (ARMv7-A) with CoreSight debug infrastructure.
+# RZ/A1L (R7S721010), RZ/A1LU (R7S721020) and RZ/A1LC (R7S721030), from the hardware manual
+# (R01UH0437EJ0700).
 #
-# JTAG scan chain note (TRM §43):
-#   The BSCANP pin selects the active JTAG TAP:
-#     BSCANP=0: CoreSight debug TAP (ARM JTAG-DP, ir_len=4) - normal debug
-#     BSCANP=1: Boundary-scan TAP  (ir_len=8, BSID=0x081A6447) - mfg test only
-#   For probe-rs we always operate in CoreSight debug mode (BSCANP=0).
+# The CoreSight components are on the APB-AP (AP 1), at the addresses of Table 43.6. BSCANP must be
+# low, or JTAG reaches the boundary scan TAP instead.
 #
-# CoreSight address map (TRM Table 43.6, "Debug-APB Address viewed from Debugger"):
-#   0x80000000: DAP ROM table
-#   0x80030000: CA9-DBG (CPU0 debug registers)
-#   0x80038000: CA9-CTI (CPU0 cross-trigger interface)
-#
-# AP topology:
-#   AP0: MEM-AP mastering the AHB bus (SDRAM, SRAM, peripherals)
-#   AP1: APB-AP mastering the debug-APB bus (CoreSight components)
-#   Debug component access goes through AP1 (debug-APB addresses above).
-#
-# RTT notes:
-#   Internal SRAM (0x20000000) is in the data cache domain. If the Cortex-A9
-#   cache is enabled, probe-rs reads via MEM-AP will see stale cached data.
-#   Workaround: place the RTT control block in the non-cached SRAM mirror
-#   at 0x60000000-0x6009FFFF (MMU area 10, NORMAL_NOT_CACHED).
-#   The rtt_scan_ranges below include both regions.
+# The on-chip RAM (Table 40.1) is also visible at a mirror address, which firmware commonly maps
+# uncached. RTT control blocks can be in either.
 ---
 name: RZ/A1L Series
 manufacturer:
@@ -44,38 +27,38 @@ variants:
           ir_len: 4
     rtt_scan_ranges:
       - start: 0x20000000
-        end: 0x2009FFFF
+        end: 0x20300000
       - start: 0x60000000
-        end: 0x6009FFFF
-      - start: 0x0C000000
-        end: 0x0FFFFFFF
+        end: 0x60300000
+      - start: 0xC000000
+        end: 0x10000000
     memory_map:
       - !Nvm
         name: NOR_CS0
         range:
-          start: 0x00000000
-          end: 0x03FFFFFF
+          start: 0x0
+          end: 0x4000000
+        cores:
+          - core0
+      - !Ram
+        name: SDRAM_CS3
+        range:
+          start: 0xC000000
+          end: 0x10000000
         cores:
           - core0
       - !Ram
         name: InternalSRAM
         range:
           start: 0x20000000
-          end: 0x202FFFFF
+          end: 0x20300000
         cores:
           - core0
       - !Ram
-        name: InternalSRAM_NonCached
+        name: InternalSRAM_Mirror
         range:
           start: 0x60000000
-          end: 0x602FFFFF
-        cores:
-          - core0
-      - !Ram
-        name: SDRAM_CS3
-        range:
-          start: 0x0C000000
-          end: 0x0FFFFFFF
+          end: 0x60300000
         cores:
           - core0
   - name: R7S721020
@@ -93,38 +76,38 @@ variants:
           ir_len: 4
     rtt_scan_ranges:
       - start: 0x20000000
-        end: 0x2009FFFF
+        end: 0x20300000
       - start: 0x60000000
-        end: 0x6009FFFF
-      - start: 0x0C000000
-        end: 0x0FFFFFFF
+        end: 0x60300000
+      - start: 0xC000000
+        end: 0x10000000
     memory_map:
       - !Nvm
         name: NOR_CS0
         range:
-          start: 0x00000000
-          end: 0x03FFFFFF
+          start: 0x0
+          end: 0x4000000
+        cores:
+          - core0
+      - !Ram
+        name: SDRAM_CS3
+        range:
+          start: 0xC000000
+          end: 0x10000000
         cores:
           - core0
       - !Ram
         name: InternalSRAM
         range:
           start: 0x20000000
-          end: 0x202FFFFF
+          end: 0x20300000
         cores:
           - core0
       - !Ram
-        name: InternalSRAM_NonCached
+        name: InternalSRAM_Mirror
         range:
           start: 0x60000000
-          end: 0x602FFFFF
-        cores:
-          - core0
-      - !Ram
-        name: SDRAM_CS3
-        range:
-          start: 0x0C000000
-          end: 0x0FFFFFFF
+          end: 0x60300000
         cores:
           - core0
   - name: R7S721030
@@ -142,37 +125,37 @@ variants:
           ir_len: 4
     rtt_scan_ranges:
       - start: 0x20000000
-        end: 0x2009FFFF
+        end: 0x20200000
       - start: 0x60000000
-        end: 0x6009FFFF
-      - start: 0x0C000000
-        end: 0x0FFFFFFF
+        end: 0x60200000
+      - start: 0xC000000
+        end: 0x10000000
     memory_map:
       - !Nvm
         name: NOR_CS0
         range:
-          start: 0x00000000
-          end: 0x03FFFFFF
+          start: 0x0
+          end: 0x4000000
+        cores:
+          - core0
+      - !Ram
+        name: SDRAM_CS3
+        range:
+          start: 0xC000000
+          end: 0x10000000
         cores:
           - core0
       - !Ram
         name: InternalSRAM
         range:
           start: 0x20000000
-          end: 0x202FFFFF
+          end: 0x20200000
         cores:
           - core0
       - !Ram
-        name: InternalSRAM_NonCached
+        name: InternalSRAM_Mirror
         range:
           start: 0x60000000
-          end: 0x602FFFFF
-        cores:
-          - core0
-      - !Ram
-        name: SDRAM_CS3
-        range:
-          start: 0x0C000000
-          end: 0x0FFFFFFF
+          end: 0x60200000
         cores:
           - core0
