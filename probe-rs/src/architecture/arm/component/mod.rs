@@ -25,7 +25,7 @@ use crate::{
 
 pub use self::itm::Itm;
 pub use dwt::Dwt;
-pub use pmu::{PerformanceMonitoringUnit, PmuEvent, PmuSnapshot};
+pub use pmu::{PerformanceMonitoringUnit, PmuCount, PmuEvent, PmuSnapshot, UnknownPmuEvent};
 pub use ptm::ProgramTraceMacrocell;
 pub use scs::Scs;
 pub use swo::Swo;
@@ -523,34 +523,6 @@ fn extract_ptm_bytes(raw: &[u8], trace_id: u8, initial_id: u8) -> Vec<u8> {
     }
 
     ptm_bytes
-}
-
-/// Configure the PMU to count the given events and enable it.
-///
-/// Call this while the core is halted.  After returning, resume the core and
-/// let it run.  Later, halt the core again and call [`snapshot_pmu`] to read
-/// the accumulated counts.
-pub(crate) fn configure_pmu(
-    interface: &mut dyn ArmDebugInterface,
-    components: &[CoresightComponent],
-    events: &[PmuEvent],
-) -> Result<(), ArmError> {
-    let mut pmu =
-        PerformanceMonitoringUnit::new(interface, find_component(components, PeripheralType::Pmu)?);
-    pmu.configure(events)
-}
-
-/// Read a snapshot of PMU counter values.
-///
-/// Call this while the core is halted (typically after `configure_pmu` + run).
-pub(crate) fn snapshot_pmu(
-    interface: &mut dyn ArmDebugInterface,
-    components: &[CoresightComponent],
-    events: &[PmuEvent],
-) -> Result<PmuSnapshot, ArmError> {
-    let mut pmu =
-        PerformanceMonitoringUnit::new(interface, find_component(components, PeripheralType::Pmu)?);
-    pmu.read_results(events)
 }
 
 /// Configures DWT trace unit `unit` to begin tracing `address`.

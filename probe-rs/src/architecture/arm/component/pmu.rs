@@ -1,169 +1,210 @@
-//! Performance Monitoring Unit (PMU) driver for ARM Cortex-A9.
+//! Driver for the Performance Monitoring Unit (PMU) of the Cortex-A9.
 //!
-//! The PMU is a CoreSight component accessed via the APB debug bus.  Its base
-//! address is discovered automatically through the ROM-table walk
-//! (`PeripheralType::Pmu`).  All register accesses go through the standard
-//! `component.read_reg` / `component.write_reg` helpers so the core does not
-//! need to be halted during readout.
-//!
-//! **Register offsets** follow the IHI0029 "ARM Performance Monitors
-//! Architecture" external debug register map (PMUv2).  Cross-reference:
-//! ARM DDI 0388I (Cortex-A9 TRM r4p1) §11.3 "PMU External register summary".
+//! See the Cortex-A9 TRM (ARM DDI 0388I), chapter 11.
 
-use crate::{
-    architecture::arm::{ArmDebugInterface, ArmError, memory::CoresightComponent},
-};
+use crate::architecture::arm::{ArmDebugInterface, ArmError, memory::CoresightComponent};
 
-// ── External debug register offsets (from PMU component base address) ────────
-// Cortex-A9 PMU memory-mapped (APB, PADDRDBG[12]=1) register offsets, DDI0388-i Table 11.1.
-const PMEVCNTR_BASE: u32 = 0x000; // PMXEVCNTRn = base + 4*n   (n = 0..5)
-const PMCCNTR: u32 = 0x07C; // Cycle counter, register #31 (32-bit)
-const PMEVTYPER_BASE: u32 = 0x400; // PMXEVTYPERn = base + 4*n  (n = 0..5)
+// Register offsets, Table 11.1.
+const PMXEVCNTR0: u32 = 0x000; // Event counters, one word each
+const PMCCNTR: u32 = 0x07C; // Cycle counter
+const PMXEVTYPER0: u32 = 0x400; // Event selection of each counter
 const PMCNTENSET: u32 = 0xC00; // Counter enable set
 const PMCNTENCLR: u32 = 0xC20; // Counter enable clear
-const PMOVSR: u32 = 0xC80; // Overflow flag status (write 1 to clear)
-const PMCR: u32 = 0xE04; // PMU control register
+const PMOVSR: u32 = 0xC80; // Overflow flags, cleared by writing 1
+const PMCR: u32 = 0xE04; // Control register
+const PMLAR: u32 = 0xFB0; // Lock access register
 
-// ── PMCR bit fields ───────────────────────────────────────────────────────────
-const PMCR_E: u32 = 1 << 0; // Global enable
-const PMCR_P: u32 = 1 << 1; // Reset all event counters to 0
-const PMCR_C: u32 = 1 << 2; // Reset cycle counter to 0
-#[allow(dead_code)]
-const PMCR_D: u32 = 1 << 3; // Clock divider (0 = count every cycle)
-const PMCR_N_SHIFT: u32 = 11; // N-field: number of event counters [15:11]
-const PMCR_N_MASK: u32 = 0x1F;
+const LAR_UNLOCK_KEY: u32 = 0xC5AC_CE55;
 
-// ── PMCNTENSET / PMCNTENCLR bit 31 = cycle counter ───────────────────────────
-const PMCNTEN_CCNTR: u32 = 1 << 31;
+const PMCR_ENABLE: u32 = 1 << 0;
+const PMCR_RESET_EVENT_COUNTERS: u32 = 1 << 1;
+const PMCR_RESET_CYCLE_COUNTER: u32 = 1 << 2;
 
-/// Cortex-A9 PMU hardware event selectors.
-///
-/// Values are the 8-bit event identifiers written into PMEVTYPERn
-/// (ARM DDI 0388I Table 11-23).
-/// Only events the Cortex-A9 actually implements are exposed.
-///
-/// The A9 implements architectural events `0x00`–`0x12` (DDI0388-i Table 11.5) — but with two
-/// gaps: `0x08` (INST_RETIRED) and `0x0E` (BR_RETURN_RETIRED) are **not** implemented; the A9
-/// provides equivalents at `0x68` and `0x6E`. The generic ARMv7 "common" events `0x13`–`0x1E`
-/// are not implemented on the A9 (it would silently count nothing); the useful microarchitectural
-/// counters live in the A9-specific `0x40`–`0x6B` range instead (DDI0388-i Table 11.6).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[repr(u8)]
-pub enum PmuEvent {
-    /// Software-triggered increment via PMSWINC.
-    SoftwareIncrement = 0x00,
-    /// Instruction fetch that causes a refill in the L1 instruction cache.
-    L1ICacheRefill = 0x01,
-    /// Instruction TLB refill.
-    ItlbRefill = 0x02,
-    /// Data access that causes a refill in the L1 data cache.
-    L1DCacheRefill = 0x03,
-    /// Data or unified cache access.
-    L1DCacheAccess = 0x04,
-    /// Data TLB refill.
-    DtlbRefill = 0x05,
-    /// Data reads (including SWP, LDM, etc.).
-    DataRead = 0x06,
-    /// Data writes (including SWP, STM, etc.).
-    DataWrite = 0x07,
+/// The bit of the cycle counter in PMCNTENSET, PMCNTENCLR and PMOVSR. Bit n is event counter n.
+const CYCLE_COUNTER: u32 = 1 << 31;
+
+macro_rules! pmu_events {
+    ($($(#[$doc:meta])* $variant:ident = $number:literal, $name:literal;)*) => {
+        /// An event that the PMU of the Cortex-A9 counts, Tables 11.5 and 11.6.
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        #[repr(u8)]
+        pub enum PmuEvent {
+            $($(#[$doc])* $variant = $number,)*
+        }
+
+        impl PmuEvent {
+            /// All events.
+            pub const ALL: &[Self] = &[$(Self::$variant,)*];
+
+            /// The name of the event, which [`FromStr`](std::str::FromStr) accepts.
+            pub fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+pmu_events! {
+    /// Software increment.
+    SoftwareIncrement = 0x00, "sw-incr";
+    /// Instruction cache miss.
+    L1ICacheRefill = 0x01, "l1i-cache-refill";
+    /// Instruction micro TLB miss.
+    ItlbRefill = 0x02, "itlb-refill";
+    /// Data cache miss.
+    L1DCacheRefill = 0x03, "l1d-cache-refill";
+    /// Data cache access.
+    L1DCacheAccess = 0x04, "l1d-cache";
+    /// Data micro TLB miss.
+    DtlbRefill = 0x05, "dtlb-refill";
+    /// Data read.
+    DataRead = 0x06, "ld-retired";
+    /// Data write.
+    DataWrite = 0x07, "st-retired";
     /// Exception taken.
-    ExceptionTaken = 0x09,
-    /// Exception return executed.
-    ExceptionReturn = 0x0A,
-    /// Change to ContextID retired.
-    ContextIdRetired = 0x0B,
-    /// Software change of PC.
-    SWChangePC = 0x0C,
-    /// Immediate branch that is architecturally executed.
-    ImmBranchExecuted = 0x0D,
-    /// Unaligned load or store executed.
-    UnalignedAccess = 0x0F,
+    ExceptionTaken = 0x09, "exc-taken";
+    /// Exception return.
+    ExceptionReturn = 0x0A, "exc-return";
+    /// Write to the context ID.
+    ContextIdRetired = 0x0B, "cid-write-retired";
+    /// Software change of the PC.
+    SoftwareChangePc = 0x0C, "pc-write-retired";
+    /// Immediate branch.
+    ImmediateBranch = 0x0D, "br-immed-retired";
+    /// Unaligned load or store.
+    UnalignedAccess = 0x0F, "unaligned-ldst-retired";
     /// Branch mispredicted or not predicted.
-    BranchMispredict = 0x10,
-    /// Cycle counter (alias — normally the PMCCNTR is used directly).
-    CycleCountAlias = 0x11,
-    /// Predictable branches speculatively executed.
-    BranchPredicted = 0x12,
-
-    // ── Cortex-A9-specific events (DDI0388-i Table 11.6) ────────────────────────
-    /// Approximate instructions executed: count of instructions leaving the register
-    /// rename stage (A9 has no architectural `0x08`/INST_RETIRED counter).
-    InstructionExecuted = 0x68,
-    /// Predictable function returns (A9 equivalent of `0x0E`/BR_RETURN_RETIRED).
-    ProcedureCall = 0x6E,
-    /// Coherent linefill that missed in all other cores (fetched from external memory).
-    CoherentLinefillMiss = 0x50,
-    /// Coherent linefill that hit in another core's cache.
-    CoherentLinefillHit = 0x51,
-    /// Instruction-cache dependent stall cycles.
-    ICacheStall = 0x60,
-    /// Data-cache dependent stall cycles.
-    DCacheStall = 0x61,
-    /// Main TLB miss stall cycles.
-    MainTlbStall = 0x62,
-    /// STREX instructions that passed.
-    StrexPassed = 0x63,
-    /// STREX instructions that failed.
-    StrexFailed = 0x64,
-    /// Data evictions caused by a linefill (closest A9 analogue of an L1D write-back).
-    DataEviction = 0x65,
-    /// Data linefills performed on the external AXI bus.
-    DataLinefill = 0x69,
+    BranchMispredict = 0x10, "br-mis-pred";
+    /// Cycle count.
+    CycleCount = 0x11, "cpu-cycles";
+    /// Predictable branch.
+    PredictableBranch = 0x12, "br-pred";
+    /// Coherent linefill that missed in all other cores.
+    CoherentLinefillMiss = 0x50, "coherent-linefill-miss";
+    /// Coherent linefill that hit in another core.
+    CoherentLinefillHit = 0x51, "coherent-linefill-hit";
+    /// Instruction cache dependent stall cycle.
+    ICacheStall = 0x60, "icache-stall";
+    /// Data cache dependent stall cycle.
+    DCacheStall = 0x61, "dcache-stall";
+    /// Main TLB miss stall cycle.
+    MainTlbStall = 0x62, "main-tlb-stall";
+    /// STREX passed.
+    StrexPassed = 0x63, "strex-passed";
+    /// STREX failed.
+    StrexFailed = 0x64, "strex-failed";
+    /// Data eviction because of a linefill.
+    DataEviction = 0x65, "data-eviction";
+    /// Cycle in which the issue stage dispatches no instruction.
+    IssueNoDispatch = 0x66, "issue-no-dispatch";
+    /// Cycle in which the issue stage is empty.
+    IssueEmpty = 0x67, "issue-empty";
+    /// Instruction leaving the register renaming stage. This approximates the number of executed
+    /// instructions, but includes speculative ones.
+    InstructionRenamed = 0x68, "inst-renamed";
+    /// Data linefill.
+    DataLinefill = 0x69, "data-linefill";
+    /// Data linefill that the prefetcher requested.
+    PrefetchLinefill = 0x6A, "prefetch-linefill";
+    /// Hit in a prefetched cache line.
+    PrefetchHit = 0x6B, "prefetch-hit";
+    /// Predictable function return.
+    PredictableReturn = 0x6E, "br-return-pred";
+    /// Main execution unit instruction.
+    MainUnitInstruction = 0x70, "main-unit-inst";
+    /// Second execution unit instruction.
+    SecondUnitInstruction = 0x71, "second-unit-inst";
+    /// Load/store instruction.
+    LoadStoreInstruction = 0x72, "load-store-inst";
+    /// Floating-point instruction.
+    FloatingPointInstruction = 0x73, "fp-inst";
+    /// NEON instruction.
+    NeonInstruction = 0x74, "neon-inst";
+    /// Stall because all PLD slots are full.
+    PldStall = 0x80, "pld-stall";
+    /// Stall because of a write to memory.
+    WriteStall = 0x81, "write-stall";
+    /// Stall because of a main TLB miss on the instruction side.
+    ITlbMainStall = 0x82, "itlb-main-stall";
+    /// Stall because of a main TLB miss on the data side.
+    DTlbMainStall = 0x83, "dtlb-main-stall";
+    /// Stall because of an instruction micro TLB miss.
+    ITlbMicroStall = 0x84, "itlb-micro-stall";
+    /// Stall because of a data micro TLB miss.
+    DTlbMicroStall = 0x85, "dtlb-micro-stall";
+    /// Stall because of a DMB.
+    DmbStall = 0x86, "dmb-stall";
+    /// Cycle in which the integer core clock is enabled.
+    IntegerClock = 0x8A, "integer-clock";
+    /// Cycle in which the data engine clock is enabled.
+    DataEngineClock = 0x8B, "data-engine-clock";
+    /// Cycle in which the NEON clock is enabled.
+    NeonClock = 0x8C, "neon-clock";
+    /// TLB allocation because of an instruction request.
+    ITlbAllocation = 0x8D, "itlb-alloc";
+    /// TLB allocation because of a data request.
+    DTlbAllocation = 0x8E, "dtlb-alloc";
+    /// ISB instruction.
+    Isb = 0x90, "isb";
+    /// DSB instruction.
+    Dsb = 0x91, "dsb";
+    /// DMB instruction.
+    Dmb = 0x92, "dmb";
+    /// External interrupt.
+    ExternalInterrupt = 0x93, "ext-irq";
 }
 
 impl std::fmt::Display for PmuEvent {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let s = match self {
-            Self::SoftwareIncrement => "SW_INCR",
-            Self::L1ICacheRefill => "L1I_CACHE_REFILL",
-            Self::ItlbRefill => "L1I_TLB_REFILL",
-            Self::L1DCacheRefill => "L1D_CACHE_REFILL",
-            Self::L1DCacheAccess => "L1D_CACHE",
-            Self::DtlbRefill => "L1D_TLB_REFILL",
-            Self::DataRead => "LD_RETIRED",
-            Self::DataWrite => "ST_RETIRED",
-            Self::ExceptionTaken => "EXC_TAKEN",
-            Self::ExceptionReturn => "EXC_RETURN",
-            Self::ContextIdRetired => "CID_WRITE_RETIRED",
-            Self::SWChangePC => "PC_WRITE_RETIRED",
-            Self::ImmBranchExecuted => "BR_IMMED_RETIRED",
-            Self::UnalignedAccess => "UNALIGNED_LDST_RETIRED",
-            Self::BranchMispredict => "BR_MIS_PRED",
-            Self::CycleCountAlias => "CPU_CYCLES",
-            Self::BranchPredicted => "BR_PRED",
-            Self::InstructionExecuted => "INST_RETIRED_APPROX",
-            Self::ProcedureCall => "BR_RETURN_RETIRED",
-            Self::CoherentLinefillMiss => "COHERENT_LINEFILL_MISS",
-            Self::CoherentLinefillHit => "COHERENT_LINEFILL_HIT",
-            Self::ICacheStall => "ICACHE_STALL",
-            Self::DCacheStall => "DCACHE_STALL",
-            Self::MainTlbStall => "MAIN_TLB_STALL",
-            Self::StrexPassed => "STREX_PASSED",
-            Self::StrexFailed => "STREX_FAILED",
-            Self::DataEviction => "DATA_EVICTION",
-            Self::DataLinefill => "DATA_LINEFILL",
-        };
-        write!(f, "{s}")
+        f.write_str(self.name())
     }
 }
 
-/// A snapshot of PMU counter values taken at one instant.
-#[derive(Debug, Clone)]
-pub struct PmuSnapshot {
-    /// Cycle counter value (PMCCNTR).
-    pub cycles: u32,
-    /// (Event selector, count) pairs for each configured event counter slot.
-    pub events: Vec<(PmuEvent, u32)>,
+/// The name of a PMU event is not known.
+#[derive(Debug, thiserror::Error)]
+#[error("Unknown PMU event '{0}'")]
+pub struct UnknownPmuEvent(String);
+
+impl std::str::FromStr for PmuEvent {
+    type Err = UnknownPmuEvent;
+
+    fn from_str(name: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|event| event.name() == name)
+            .ok_or_else(|| UnknownPmuEvent(name.to_string()))
+    }
 }
 
-/// Driver for the Cortex-A9 Performance Monitoring Unit.
+/// The value of a 32-bit counter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PmuCount {
+    /// The value of the counter.
+    pub value: u32,
+    /// Whether the counter wrapped around, at least once.
+    pub overflowed: bool,
+}
+
+/// The counters of the PMU.
+#[derive(Debug, Clone)]
+pub struct PmuSnapshot {
+    /// The cycle counter.
+    pub cycles: PmuCount,
+    /// The configured event counters.
+    pub events: Vec<(PmuEvent, PmuCount)>,
+}
+
+/// Driver for the PMU of the Cortex-A9.
 pub struct PerformanceMonitoringUnit<'a> {
     component: &'a CoresightComponent,
     interface: &'a mut dyn ArmDebugInterface,
 }
 
 impl<'a> PerformanceMonitoringUnit<'a> {
-    /// Attach to the PMU CoreSight component.
+    /// Construct a PMU driver from a discovered CoreSight component.
     pub fn new(
         interface: &'a mut dyn ArmDebugInterface,
         component: &'a CoresightComponent,
@@ -174,86 +215,68 @@ impl<'a> PerformanceMonitoringUnit<'a> {
         }
     }
 
-    /// Read the PMCR.N field: number of event counters implemented.
-    pub fn n_counters(&mut self) -> Result<u8, ArmError> {
-        let pmcr = self.component.read_reg(self.interface, PMCR)?;
-        Ok(((pmcr >> PMCR_N_SHIFT) & PMCR_N_MASK) as u8)
+    fn write(&mut self, register: u32, value: u32) -> Result<(), ArmError> {
+        self.component.write_reg(self.interface, register, value)
     }
 
-    /// Reset and configure the PMU to count the given events.
-    ///
-    /// - Disables all counters.
-    /// - Resets cycle counter and all event counters to zero.
-    /// - Programs each available event counter slot with the requested event.
-    /// - Enables the cycle counter and requested event counters.
-    /// - Enables the PMU globally.
-    ///
-    /// Slots beyond the hardware N-counter limit are silently ignored.
+    fn read(&mut self, register: u32) -> Result<u32, ArmError> {
+        self.component.read_reg(self.interface, register)
+    }
+
+    /// The number of event counters.
+    pub fn event_counters(&mut self) -> Result<usize, ArmError> {
+        Ok((self.read(PMCR)? >> 11 & 0x1F) as usize)
+    }
+
+    /// Reset the counters, then count cycles and the given events.
     pub fn configure(&mut self, events: &[PmuEvent]) -> Result<(), ArmError> {
-        // 1. Disable all counters while we configure them.
-        self.component.write_reg(self.interface, PMCNTENCLR, 0xFFFF_FFFF)?;
-
-        // 2. Reset cycle counter + event counters, disable clock divider.
-        self.component.write_reg(
-            self.interface,
-            PMCR,
-            PMCR_P | PMCR_C, // reset both, keep E=0 for now
-        )?;
-
-        // 3. Clear overflow flags.
-        self.component.write_reg(self.interface, PMOVSR, 0xFFFF_FFFF)?;
-
-        // 4. Program event types.
-        let n = self.n_counters()? as usize;
-        let n_to_configure = events.len().min(n);
-
-        for (i, event) in events.iter().enumerate().take(n_to_configure) {
-            self.component.write_reg(
-                self.interface,
-                PMEVTYPER_BASE + 4 * i as u32,
-                *event as u32,
-            )?;
+        let available = self.event_counters()?;
+        if events.len() > available {
+            return Err(ArmError::Other(format!(
+                "{} PMU events were requested, but the PMU has only {available} event counters",
+                events.len()
+            )));
         }
 
-        // 5. Build enable mask: bit 31 = CCNTR, bits 0..n_to_configure-1 = event counters.
-        let enable_mask = PMCNTEN_CCNTR | ((1u32 << n_to_configure) - 1);
-        self.component.write_reg(self.interface, PMCNTENSET, enable_mask)?;
+        self.write(PMLAR, LAR_UNLOCK_KEY)?;
+        self.disable()?;
+        self.write(PMCR, PMCR_RESET_EVENT_COUNTERS | PMCR_RESET_CYCLE_COUNTER)?;
+        self.write(PMOVSR, u32::MAX)?;
 
-        // 6. Enable the PMU globally (PMCR.E = 1).
-        self.component.write_reg(self.interface, PMCR, PMCR_E)?;
+        for (register, event) in (PMXEVTYPER0..).step_by(4).zip(events) {
+            self.write(register, *event as u32)?;
+        }
 
-        Ok(())
+        self.write(PMCNTENSET, CYCLE_COUNTER | ((1 << events.len()) - 1))?;
+        self.write(PMCR, PMCR_ENABLE)
     }
 
-    /// Read a snapshot of the current counter values.
-    ///
-    /// `events` must match the slice passed to `configure` so the result can be
-    /// labelled correctly.
+    /// Read the counters. `events` must be those given to [`Self::configure`].
     pub fn read_results(&mut self, events: &[PmuEvent]) -> Result<PmuSnapshot, ArmError> {
-        let cycles = self.component.read_reg(self.interface, PMCCNTR)?;
+        let overflows = self.read(PMOVSR)?;
+        let cycles = PmuCount {
+            value: self.read(PMCCNTR)?,
+            overflowed: overflows & CYCLE_COUNTER != 0,
+        };
 
-        let n = self.n_counters()? as usize;
-        let n_to_read = events.len().min(n);
-
-        let mut event_counts = Vec::with_capacity(n_to_read);
-        for (i, &event) in events.iter().enumerate().take(n_to_read) {
-            let count = self.component.read_reg(
-                self.interface,
-                PMEVCNTR_BASE + 4 * i as u32,
-            )?;
-            event_counts.push((event, count));
+        let mut counts = Vec::with_capacity(events.len());
+        for (index, &event) in events.iter().enumerate() {
+            let count = PmuCount {
+                value: self.read(PMXEVCNTR0 + 4 * index as u32)?,
+                overflowed: overflows & (1 << index) != 0,
+            };
+            counts.push((event, count));
         }
 
         Ok(PmuSnapshot {
             cycles,
-            events: event_counts,
+            events: counts,
         })
     }
 
-    /// Disable the PMU (PMCR.E = 0, all counters disabled).
+    /// Stop counting.
     pub fn disable(&mut self) -> Result<(), ArmError> {
-        self.component.write_reg(self.interface, PMCNTENCLR, 0xFFFF_FFFF)?;
-        self.component.write_reg(self.interface, PMCR, 0)?;
-        Ok(())
+        self.write(PMCNTENCLR, u32::MAX)?;
+        self.write(PMCR, 0)
     }
 }

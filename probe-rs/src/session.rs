@@ -7,10 +7,11 @@ use crate::{
             ArmError, DapAccess, FullyQualifiedApAddress, SwoAccess, SwoConfig, SwoReader,
             communication_interface::{ArmDebugInterface, SwdSequence},
             component::{
-                PmuEvent, PmuSnapshot, TraceEnabledFeatures, TraceSink, get_arm_components,
+                PerformanceMonitoringUnit, PmuEvent, PmuSnapshot, TraceEnabledFeatures, TraceSink,
+                get_arm_components,
             },
             dp::{DpAddress, DpRegisterAddress},
-            memory::{ArmMemoryInterface, CoresightComponent},
+            memory::{ArmMemoryInterface, CoresightComponent, PeripheralType},
             sequences::{ArmDebugSequence, DefaultArmSequence},
         },
         riscv::{
@@ -803,65 +804,36 @@ impl Session {
         crate::architecture::arm::component::read_ptm_trace_memory(interface, &components, trace_id)
     }
 
-    /// Run PMU profiling on the given core.
+    /// Run the core for `duration`, and count PMU events.
     ///
-    /// This method:
-    /// 1. Halts the core (if not already halted).
-    /// 2. Configures the PMU to count `events` and enables it.
-    /// 3. Resumes the core.
-    /// 4. Waits `duration` for the target to run.
-    /// 5. Halts the core again.
-    /// 6. Reads and returns a [`PmuSnapshot`] with cycle + event counts.
-    ///
-    /// # Notes
-    /// - Requires the target to expose a PMU CoreSight component in its ROM table.
-    /// - The Cortex-A9 PMU supports up to 6 event counters simultaneously (`events` is
-    ///   silently truncated to the hardware limit).
+    /// Any events in excess of the counters that the PMU has are an error. The core is halted
+    /// afterwards. Only the PMU of the Cortex-A9 is supported.
     pub fn pmu_profile(
         &mut self,
         core_index: usize,
         events: &[PmuEvent],
         duration: Duration,
     ) -> Result<PmuSnapshot, Error> {
-        use std::thread::sleep;
+        const HALT_TIMEOUT: Duration = Duration::from_millis(500);
 
-        // Halt the core before configuring the PMU.
-        {
-            let mut core = self.core(core_index)?;
-            if !core.core_halted()? {
-                core.halt(Duration::from_millis(500))?;
-            }
-        }
+        self.core(core_index)?.halt(HALT_TIMEOUT)?;
 
-        // Configure the PMU (requires ArmDebugInterface + ROM table walk).
         let components = self.get_arm_components(DpAddress::Default)?;
-        {
-            let interface = self.get_arm_interface()?;
-            crate::architecture::arm::component::configure_pmu(interface, &components, events)
-                .map_err(Error::Arm)?;
-        }
+        let pmu =
+            crate::architecture::arm::component::find_component(&components, PeripheralType::Pmu)?;
+        PerformanceMonitoringUnit::new(self.get_arm_interface()?, pmu).configure(events)?;
 
-        // Resume the core so it runs and accumulates counts.
-        {
-            let mut core = self.core(core_index)?;
-            core.run()?;
-        }
+        self.core(core_index)?.run()?;
+        std::thread::sleep(duration);
+        self.core(core_index)?.halt(HALT_TIMEOUT)?;
 
-        // Let the target run for the requested duration.
-        sleep(duration);
-
-        // Halt the core so we can read stable counter values.
-        {
-            let mut core = self.core(core_index)?;
-            core.halt(Duration::from_millis(500))?;
-        }
-
-        // Read the snapshot.
-        let interface = self.get_arm_interface()?;
-        crate::architecture::arm::component::snapshot_pmu(interface, &components, events)
-            .map_err(Error::Arm)
+        let mut pmu = PerformanceMonitoringUnit::new(self.get_arm_interface()?, pmu);
+        let snapshot = pmu.read_results(events)?;
+        pmu.disable()?;
+        Ok(snapshot)
     }
 
+    /// Returns an implementation of [std::io::Read] that wraps [SwoAccess::read_swo].
     ///
     /// The implementation buffers all available bytes from
     /// [SwoAccess::read_swo] on each [std::io::Read::read],
@@ -1173,7 +1145,11 @@ impl Session {
         }
 
         sequence_handle.trace_start(interface, &components, &destination)?;
-        let enabled = crate::architecture::arm::component::setup_tracing(interface, &components, &destination)?;
+        let enabled = crate::architecture::arm::component::setup_tracing(
+            interface,
+            &components,
+            &destination,
+        )?;
 
         self.configured_trace_sink.replace(destination);
 
