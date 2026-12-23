@@ -127,18 +127,13 @@ pub(crate) async fn connect_target_output_files(
     Ok(map)
 }
 
-/// Creates the RTT client.
-///
-/// Returns `None` if there is nothing to poll: the firmware has no RTT control block, and the user
-/// asked for no scan.
 pub async fn rtt_client(
     session: &SessionInterface,
     meta: &FileMetadata,
     monitor_options: &MonitoringOptions,
-) -> anyhow::Result<Option<CliRttClient>> {
+) -> anyhow::Result<CliRttClient> {
     let scan_regions = match &meta.scan_regions {
         Some(scan_regions) => scan_regions.clone(),
-        None if !monitor_options.scan_requested() => return Ok(None),
         None => monitor_options.scan_region.clone(),
     };
 
@@ -168,11 +163,11 @@ pub async fn rtt_client(
         .await?;
 
     // The actual data processor objects will be created once we have the channel names.
-    Ok(Some(CliRttClient {
+    Ok(CliRttClient {
         handle: rtt_client.handle,
         channel_processors: vec![],
         zephyr_log_dictionary,
-    }))
+    })
 }
 
 pub struct CliRttClient {

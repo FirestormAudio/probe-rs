@@ -202,21 +202,6 @@ pub async fn monitor(
 ) -> anyhow::Result<()> {
     let host_files = parse_semihosting_options(&monitor_options.semihosting_file)?;
 
-    // Without anything to show, start the firmware and leave it running. An ELF that carries an RTT
-    // control block has an RTT client, and implies that the user wants to see its output.
-    let quiet_run = output.rtt_handle().is_none()
-        && host_files.is_none()
-        && monitor_options.output_is_default();
-    if quiet_run {
-        match mode {
-            MonitorMode::Run(boot_info) => session.boot(boot_info, 0).await?,
-            MonitorMode::AttachToRunning => {
-                session.resume_cores(Some(vec![0])).await?;
-            }
-        }
-        return Ok(());
-    }
-
     let options = MonitorOptions {
         catch_reset: vector_catch.catch_reset,
         catch_hardfault: vector_catch.catch_hardfault,

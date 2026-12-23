@@ -147,6 +147,10 @@ pub struct Cmd {
 
     #[clap(flatten)]
     pub(crate) monitor_options: MonitoringOptions,
+
+    /// Start the firmware and exit, without showing its output. Not supported for embedded tests.
+    #[clap(long, help_heading = "RUN OPTIONS")]
+    pub(crate) detach: bool,
 }
 
 #[derive(Debug, Clone, clap::Args)]
@@ -249,26 +253,13 @@ pub(crate) struct MonitoringOptions {
     pub semihosting_file: Vec<String>,
 }
 
-impl MonitoringOptions {
-    /// Whether the user asked to scan for an RTT control block.
-    pub(crate) fn scan_requested(&self) -> bool {
-        !matches!(&self.scan_region, ScanRegion::Ranges(ranges) if ranges.is_empty())
-    }
-
-    /// Whether the user asked for no output beyond what the firmware itself provides.
-    pub(crate) fn output_is_default(&self) -> bool {
-        !self.scan_requested()
-            && !self.list_rtt
-            && self.rtt_up_channels.is_empty()
-            && self.target_output_file.is_empty()
-            && !self.always_print_stacktrace
-    }
-}
-
 impl Cmd {
     pub async fn run(self, client: RpcClient, utc_offset: UtcOffset) -> anyhow::Result<()> {
         // Detect run mode based on ELF file
         let run_mode = detect_run_mode(&self)?;
+        if self.detach && matches!(run_mode, RunMode::Test(_)) {
+            anyhow::bail!("--detach can not be used with embedded tests");
+        }
 
         let file_meta = parse_metadata(&self.path).await?;
         // Report a bad mapping before the target is touched.
@@ -293,12 +284,17 @@ impl Cmd {
             &self.path,
             format,
             self.download_options,
-            rtt_client.as_ref().map(|client| client.handle()),
+            Some(rtt_client.handle()),
             None,
         )
         .await?;
 
-        let output = TargetOutput::new(decoders, rtt_client, &self.monitor_options).await?;
+        if self.detach {
+            session.boot(boot_info, 0).await?;
+            return Ok(());
+        }
+
+        let output = TargetOutput::new(decoders, Some(rtt_client), &self.monitor_options).await?;
 
         // Run firmware based on run mode
         if let RunMode::Test(elf_info) = run_mode {

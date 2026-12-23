@@ -370,7 +370,9 @@ pub async fn parse_metadata(path: &Path) -> anyhow::Result<FileMetadata> {
         match DefmtState::try_from_bytes(&elf) {
             Ok(state) => state,
             Err(error) => {
-                tracing::debug!("Skipping defmt metadata for ELF without usable .defmt data: {error:?}");
+                tracing::debug!(
+                    "Skipping defmt metadata for ELF without usable .defmt data: {error:?}"
+                );
                 None
             }
         }

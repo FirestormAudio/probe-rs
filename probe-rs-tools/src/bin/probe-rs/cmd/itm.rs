@@ -2,7 +2,10 @@
 
 use std::time::{Duration, Instant};
 
-use probe_rs::architecture::arm::{component::{TraceMemoryConfig, TraceSink}, swo::SwoConfig};
+use probe_rs::architecture::arm::{
+    component::{TraceMemoryConfig, TraceSink},
+    swo::SwoConfig,
+};
 use probe_rs::config::Registry;
 use probe_rs::probe::list::Lister;
 
