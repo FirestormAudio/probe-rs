@@ -7,6 +7,7 @@ pub mod flash;
 pub mod logging;
 pub mod meta;
 pub mod probe_config;
+pub mod ptm_flow;
 pub mod pwr;
 pub mod rtt;
 pub mod samply;

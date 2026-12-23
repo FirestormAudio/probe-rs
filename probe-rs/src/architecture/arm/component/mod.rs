@@ -1,12 +1,10 @@
 //! Types and functions for interacting with CoreSight Components
 
-use std::time::{Duration, Instant};
-
 mod dwt;
 mod itm;
+mod pmu;
 mod ptm;
 pub mod ptm_decoder;
-mod pmu;
 mod scs;
 mod swo;
 mod tmc;
@@ -29,7 +27,7 @@ pub use pmu::{PerformanceMonitoringUnit, PmuCount, PmuEvent, PmuSnapshot, Unknow
 pub use ptm::ProgramTraceMacrocell;
 pub use scs::Scs;
 pub use swo::Swo;
-pub use tmc::{Mode as TmcMode, TraceMemoryController};
+pub use tmc::TraceMemoryController;
 pub use tpiu::Tpiu;
 pub use trace_funnel::TraceFunnel;
 
@@ -51,32 +49,27 @@ pub enum TraceSink {
     TraceMemory(TraceMemoryConfig),
 }
 
-/// PTM/ETF trace-memory configuration.
+/// Options for the trace source, if it is a Program Trace Macrocell.
 #[derive(Debug, Copy, Clone, Default)]
 pub struct TraceMemoryConfig {
-    /// Enable PTM timestamp packets when the trace source advertises support.
+    /// Include timestamps in the trace.
     pub timestamps: bool,
-    /// Enable PTM return-stack packets when the trace source advertises support.
-    pub return_stack: bool,
-    /// Enable PTM branch-broadcast mode (ETMCR bit[8]).
+    /// Omit the target address of returns that a return stack predicts.
     ///
-    /// In branch-broadcast mode the PTM emits a branch address packet for every executed
-    /// branch, including direct (compile-time-known) branches.  This allows offline
-    /// execution reconstruction without an ELF, at the cost of higher trace bandwidth.
+    /// This saves bandwidth, but the decoder must model the return stack.
+    pub return_stack: bool,
+    /// Branch broadcast: also include the target address of direct branches.
     pub branch_broadcast: bool,
 }
 
-/// Reports which optional PTM features were actually activated during trace setup.
-///
-/// Returned by [`setup_tracing`] so callers can emit clear diagnostics when a requested feature
-/// was not advertised by the connected trace source.
+/// The options of [`TraceMemoryConfig`] that the trace source supports, and that were enabled.
 #[derive(Debug, Copy, Clone, Default)]
 pub struct TraceEnabledFeatures {
-    /// True if timestamp packets will be emitted by the PTM.
+    /// See [`TraceMemoryConfig::timestamps`].
     pub timestamps: bool,
-    /// True if the PTM return-stack was enabled.
+    /// See [`TraceMemoryConfig::return_stack`].
     pub return_stack: bool,
-    /// True if branch-broadcast mode was enabled.
+    /// See [`TraceMemoryConfig::branch_broadcast`].
     pub branch_broadcast: bool,
 }
 
@@ -136,56 +129,6 @@ pub trait DebugComponentInterface:
             self.clone().into(),
         )
     }
-}
-
-fn wait_for_tmc_ready(tmc: &mut TraceMemoryController<'_>, context: &str) -> Result<(), ArmError> {
-    const TMC_READY_TIMEOUT: Duration = Duration::from_millis(500);
-
-    let start = Instant::now();
-    while !tmc.ready().map_err(|e| ArmError::Other(e.to_string()))? {
-        if start.elapsed() >= TMC_READY_TIMEOUT {
-            let empty = tmc.empty().map_err(|e| ArmError::Other(e.to_string()))?;
-            let full = tmc.full().map_err(|e| ArmError::Other(e.to_string()))?;
-            let triggered = tmc.triggered().map_err(|e| ArmError::Other(e.to_string()))?;
-            let fill_level = tmc
-                .fill_level()
-                .map_err(|e| ArmError::Other(e.to_string()))?;
-
-            return Err(ArmError::Other(format!(
-                "Timed out waiting for ETF ready during {context} after {:?} (empty={empty}, full={full}, triggered={triggered}, fill_level={fill_level})",
-                start.elapsed()
-            )));
-        }
-    }
-
-    Ok(())
-}
-
-fn tmc_words_available_before_stop(
-    tmc: &mut TraceMemoryController<'_>,
-) -> Result<usize, ArmError> {
-    let fifo_size = tmc.fifo_size()? as usize;
-    let fill_level = tmc.fill_level().map_err(|e| ArmError::Other(e.to_string()))? as usize;
-    let read_pointer = tmc.read_pointer()? as usize;
-    let write_pointer = tmc.write_pointer()? as usize;
-    let full_buffer = tmc.full().map_err(|e| ArmError::Other(e.to_string()))?
-        || tmc.triggered().map_err(|e| ArmError::Other(e.to_string()))?;
-
-    let pointer_distance = if fifo_size == 0 {
-        0
-    } else if write_pointer >= read_pointer {
-        write_pointer - read_pointer
-    } else {
-        fifo_size - ((read_pointer - write_pointer) % fifo_size)
-    };
-
-    let bytes_to_read = if full_buffer {
-        fifo_size
-    } else {
-        fill_level.max(pointer_distance).min(fifo_size)
-    };
-
-    Ok(bytes_to_read / core::mem::size_of::<u32>())
 }
 
 /// Reads all the available ARM CoresightComponents of the currently attached target.
@@ -286,24 +229,24 @@ fn configure_tpiu(
 ///
 /// Expects to be given a list of all ROM table `components` as the second argument.
 ///
-/// Returns [`TraceEnabledFeatures`] describing which optional PTM features were actually
-/// activated.  For non-`TraceMemory` sinks the returned struct will always be all-false.
+/// Returns the optional features that were enabled, which only a PTM has.
 pub(crate) fn setup_tracing(
     interface: &mut dyn ArmDebugInterface,
     components: &[CoresightComponent],
     sink: &TraceSink,
 ) -> Result<TraceEnabledFeatures, Error> {
     let mut enabled = TraceEnabledFeatures::default();
-    // Configure DWT/ITM when present. Cortex-A/R trace paths may provide PTM + funnel +
-    // ETF/TPIU without M-profile DWT/ITM blocks.
-    if let Ok(dwt_component) = find_component(components, PeripheralType::Dwt) {
-        let mut dwt = Dwt::new(interface, dwt_component);
+    let has_ptm = find_component(components, PeripheralType::Ptm).is_ok();
+
+    // Cortex-A/R cores with a PTM have no DWT and ITM.
+    if !has_ptm {
+        // Configure DWT
+        let mut dwt = Dwt::new(interface, find_component(components, PeripheralType::Dwt)?);
         dwt.enable()?;
         dwt.enable_exception_trace()?;
-    }
 
-    if let Ok(itm_component) = find_component(components, PeripheralType::Itm) {
-        let mut itm = Itm::new(interface, itm_component);
+        // Configure ITM
+        let mut itm = Itm::new(interface, find_component(components, PeripheralType::Itm)?);
         itm.unlock()?;
         itm.tx_enable()?;
     }
@@ -347,30 +290,29 @@ pub(crate) fn setup_tracing(
                 find_component(components, PeripheralType::Tmc)?,
             );
 
-            // Clear out the TMC FIFO and restart capture. The mode (Software or Circular) was
-            // already set by trace_start() — either the default (Software) or a device-specific
-            // override (e.g. Circular for RZA1L). Changing the mode here would override that.
-            tmc.disable_capture()?;
-            wait_for_tmc_ready(&mut tmc, "trace setup")?;
+            // Clear out the TMC FIFO before initiating the capture.
+            //
+            // An instruction trace is far too fast to be read while the core runs, so keep the
+            // newest part. Other data is read continuously, in software-polled mode.
+            tmc.set_mode(if has_ptm {
+                tmc::Mode::Circular
+            } else {
+                tmc::Mode::Software
+            })?;
+            tmc.stop_on_flush(false)?;
             tmc.enable_formatter()?;
 
             tmc.enable_capture()?;
 
-            // Enable any PTM (Program Trace Macrocell) sources found in the ROM table.
-            // PTMs are present on ARMv7-A/R cores (Cortex-A5/A7/A8/A9/A15, Cortex-R4/R5).
-            // Trace IDs are assigned starting at 1; each PTM on the ATB bus needs a unique ID.
-            for (idx, ptm_component) in components
+            for (index, component) in components
                 .iter()
                 .filter_map(|c| c.find_component(PeripheralType::Ptm))
                 .enumerate()
             {
-                let trace_id = (idx + 1) as u8;
-                let mut ptm = ProgramTraceMacrocell::new(interface, ptm_component);
-                // OR-accumulate: a feature is reported as enabled if any PTM on this ATB bus
-                // activates it (all PTMs are configured identically so this is typically all-or-nothing).
-                let ptm_features = ptm.enable(trace_id, *config)?;
-                enabled.timestamps |= ptm_features.timestamps;
-                enabled.return_stack |= ptm_features.return_stack;
+                // Each source on the trace bus needs an ID of its own.
+                let trace_id = index as u8 + 1;
+                enabled =
+                    ProgramTraceMacrocell::new(interface, component).enable(trace_id, *config)?;
             }
         }
     }
@@ -399,40 +341,52 @@ pub(crate) fn read_trace_memory(
     let mut tmc =
         TraceMemoryController::new(interface, find_component(components, PeripheralType::Tmc)?);
 
-    let words_to_read = tmc_words_available_before_stop(&mut tmc)?;
+    let fifo_size = tmc.fifo_size()?;
 
-    // Stop capture before draining. Without this, data could be written while being read,
-    // causing corrupted frames — especially critical in Circular mode.
-    tmc.disable_capture().map_err(|e| ArmError::Other(e.to_string()))?;
-    wait_for_tmc_ready(&mut tmc, "trace memory drain")?;
+    // This sequence is taken from "CoreSight Trace memory Controller Technical Reference Manual"
+    // Section 2.2.2 "Software FIFO Mode". Without following this procedure, the trace data does
+    // not properly stop even after disabling capture.
 
-    // Drain the ETF via the RRD register.
-    //
-    // In software FIFO mode the RRD register eventually returns the 0xFFFF_FFFF sentinel.
-    // In circular-buffer ETF mode on RZ/A1L, relying on that sentinel can hang indefinitely,
-    // so we bound the read count from the pre-stop fill level or full buffer size.
+    // Read all of the data from the ETM into a vector for further processing.
     let mut etf_trace: Vec<u8> = Vec::new();
-    for _ in 0..words_to_read {
+    loop {
         match tmc.read()? {
             Some(data) => etf_trace.extend_from_slice(&data.to_le_bytes()),
-            None => break,
+            None => {
+                // If there's nothing available in the FIFO, we can only break out of reading if we
+                // have an integer number of formatted frames, which are 16 bytes each.
+                if etf_trace.len().is_multiple_of(16) {
+                    break;
+                }
+            }
+        }
+
+        // If the FIFO is being filled faster than we can read it, break out after reading a
+        // maximum number of frames.
+        let frame_boundary = etf_trace.len().is_multiple_of(16);
+
+        if frame_boundary && etf_trace.len() >= fifo_size as usize {
+            break;
         }
     }
 
-    // The TMC formats data into frames, each 16 bytes, from multiple trace sources.
-    // Extract only ITM data (ATID 13, set by Itm::tx_enable()).
+    // The TMC formats data into frames, as it contains trace data from multiple data sources. We
+    // need to deserialize the frames and pull out only the data source of interest. For now, all
+    // we care about is the ITM data.
+
     let mut id = 0.into();
     let mut itm_trace = Vec::new();
 
+    // Process each formatted frame and extract the multiplexed trace data.
     let (chunks, _rem) = etf_trace.as_chunks::<16>();
     for frame_buffer in chunks {
         let mut frame = tmc::Frame::new(frame_buffer, id);
-        for (fid, data) in &mut frame {
-            match fid.into() {
+        for (id, data) in &mut frame {
+            match id.into() {
                 // ITM ATID, see Itm::tx_enable()
-                13u8 => itm_trace.push(data),
-                0u8 => (),
-                other => tracing::warn!("Unexpected trace source ATID {other}: {data:#04x}, ignoring"),
+                13 => itm_trace.push(data),
+                0 => (),
+                id => tracing::warn!("Unexpected trace source ATID {id}: {data}, ignoring"),
             }
         }
         id = frame.id();
@@ -441,42 +395,24 @@ pub(crate) fn read_trace_memory(
     Ok(itm_trace)
 }
 
-/// Read PTM instruction trace data from the ETF circular buffer.
+/// Read the instruction trace of a PTM from the trace memory, then start a new capture.
 ///
-/// Stops ETF capture, drains the buffer, demultiplexes frames filtering to the specified PTM
-/// trace ID, then re-enables capture so tracing continues (the circular buffer will resume
-/// overwriting oldest data).
-///
-/// # Args
-/// * `interface` - The debug probe interface.
-/// * `components` - CoreSight components from the ROM table.
-/// * `trace_id` - The ATB trace source ID assigned to the PTM (set by [`ProgramTraceMacrocell::enable`]).
-///   Typically `1` for the first (and only) PTM on a Cortex-A9.
+/// `trace_id` is the ID given to [`ProgramTraceMacrocell::enable`].
 pub(crate) fn read_ptm_trace_memory(
     interface: &mut dyn ArmDebugInterface,
     components: &[CoresightComponent],
     trace_id: u8,
-) -> Result<Vec<u8>, ArmError> {
+) -> Result<Vec<u8>, Error> {
     let mut tmc =
         TraceMemoryController::new(interface, find_component(components, PeripheralType::Tmc)?);
 
-    let words_to_read = tmc_words_available_before_stop(&mut tmc)?;
+    tmc.flush_and_stop()?;
+    let raw = tmc.drain()?;
 
-    // Stop capture; wait until ETF pipelines are fully drained.
-    tmc.disable_capture().map_err(|e| ArmError::Other(e.to_string()))?;
-    wait_for_tmc_ready(&mut tmc, "PTM trace drain")?;
-
-    // Drain via RRD using a bounded word count.
-    let mut raw: Vec<u8> = Vec::new();
-    for _ in 0..words_to_read {
-        match tmc.read()? {
-            Some(word) => raw.extend_from_slice(&word.to_le_bytes()),
-            None => break,
-        }
-    }
-
-    // Re-enable capture so circular tracing resumes immediately.
-    tmc.enable_capture().map_err(|e| ArmError::Other(e.to_string()))?;
+    tmc.disable_capture()?;
+    tmc.wait_until_ready()?;
+    tmc.stop_on_flush(false)?;
+    tmc.enable_capture()?;
 
     Ok(choose_best_ptm_bytes(&raw, trace_id))
 }
@@ -494,7 +430,9 @@ fn choose_best_ptm_bytes(raw: &[u8], trace_id: u8) -> Vec<u8> {
 
         for initial_id in [0u8, trace_id] {
             let ptm_bytes = extract_ptm_bytes(&raw[offset..], trace_id, initial_id);
-            let score = ptm_decoder::Decoder::new(&ptm_bytes, 0).count();
+            let score = ptm_decoder::Decoder::new(&ptm_bytes)
+                .filter(|packet| !matches!(packet, ptm_decoder::PtmPacket::Unknown { .. }))
+                .count();
 
             if score > best_score || (score == best_score && ptm_bytes.len() > best_bytes.len()) {
                 best_score = score;
@@ -613,15 +551,13 @@ mod tests {
         let extracted = choose_best_ptm_bytes(&raw, trace_id);
         assert!(extracted.starts_with(&ptm));
 
-        let packets: Vec<_> = ptm_decoder::Decoder::new(&extracted, 0).collect();
-        assert!(packets.iter().any(|packet| matches!(packet, ptm_decoder::PtmPacket::Sync)));
-        assert!(packets.iter().any(|packet| matches!(
-            packet,
-            ptm_decoder::PtmPacket::ISync {
-                pc: 0x10,
-                cpsr_low8: 0xD3,
-                context_id: 0,
-            }
-        )));
+        let packets: Vec<_> = ptm_decoder::Decoder::new(&extracted).collect();
+        assert!(matches!(
+            packets[..2],
+            [
+                ptm_decoder::PtmPacket::Sync,
+                ptm_decoder::PtmPacket::ISync { address: 0x10, .. }
+            ]
+        ));
     }
 }

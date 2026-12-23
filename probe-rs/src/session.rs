@@ -783,21 +783,16 @@ impl Session {
         }
     }
 
-    /// Read raw PTM instruction trace bytes from the ETF circular buffer.
+    /// Read the instruction trace of a Program Trace Macrocell from the trace memory.
     ///
-    /// This stops ETF capture, drains the buffer, extracts bytes matching `trace_id`
-    /// (the ATB trace source ID assigned to the PTM — typically `1`), then re-enables
-    /// capture so circular tracing resumes.
+    /// The first PTM of the target has the `trace_id` 1. Decode the data with
+    /// [`ptm_decoder`](crate::architecture::arm::component::ptm_decoder).
     ///
-    /// Must be called after [`Session::setup_tracing`] with [`TraceSink::TraceMemory`].
-    pub fn read_ptm_trace_data(&mut self, trace_id: u8) -> Result<Vec<u8>, ArmError> {
-        match self
-            .configured_trace_sink
-            .as_ref()
-            .ok_or(ArmError::TracingUnconfigured)?
-        {
-            TraceSink::TraceMemory(_) => {}
-            _ => return Err(ArmError::TracingUnconfigured),
+    /// The capture is stopped to read it, then a new one is started. Call
+    /// [`Session::setup_tracing`] with [`TraceSink::TraceMemory`] first.
+    pub fn read_ptm_trace_data(&mut self, trace_id: u8) -> Result<Vec<u8>, Error> {
+        if !matches!(self.configured_trace_sink, Some(TraceSink::TraceMemory(_))) {
+            return Err(ArmError::TracingUnconfigured.into());
         }
         let components = self.get_arm_components(DpAddress::Default)?;
         let interface = self.get_arm_interface()?;
@@ -1105,8 +1100,8 @@ impl Session {
 
     /// Configure the target and probe for serial wire view (SWV) tracing.
     ///
-    /// Returns [`TraceEnabledFeatures`] describing which optional PTM features were actually
-    /// activated.  For SWO/TPIU sinks this will always be all-false.
+    /// Returns the options of [`TraceSink::TraceMemory`] that the target supports, and that were
+    /// enabled.
     pub fn setup_tracing(
         &mut self,
         core_index: usize,

@@ -217,10 +217,8 @@ enum Subcommand {
     /// Configure and monitor ITM trace packets from the target.
     #[clap(name = "itm")]
     Itm(cmd::itm::Cmd),
-    /// Drain PTM instruction trace from the ETF circular buffer.
     #[clap(name = "read-trace")]
     ReadTrace(cmd::read_trace::Cmd),
-    /// Measure performance counters on an ARM Cortex-A target.
     #[clap(name = "pmu")]
     Pmu(cmd::pmu::Cmd),
     Chip(cmd::chip::Cmd),

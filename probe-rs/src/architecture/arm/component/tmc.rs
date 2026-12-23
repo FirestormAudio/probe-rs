@@ -3,6 +3,8 @@
 //! The embedded trace memory controller exposes a means of buffering and storing trace data in
 //! on-device SRAM for extraction either via the TPIU or via the debug interface.
 
+use std::time::{Duration, Instant};
+
 use crate::{
     Error,
     architecture::arm::{
@@ -13,12 +15,10 @@ use crate::{
 
 const REGISTER_OFFSET_RSZ: u32 = 0x04;
 const REGISTER_OFFSET_RRD: u32 = 0x10;
-const REGISTER_OFFSET_RRP: u32 = 0x14;
-const REGISTER_OFFSET_RWP: u32 = 0x18;
 const REGISTER_OFFSET_CTL: u32 = 0x20;
 const REGISTER_OFFSET_CBUFLVL: u32 = 0x30;
-const REGISTER_OFFSET_RRPHI: u32 = 0x38;
-const REGISTER_OFFSET_RWPHI: u32 = 0x3C;
+
+const READY_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// Selects the operating mode of the Trace Memory Controller.
 #[repr(u8)]
@@ -57,9 +57,13 @@ impl<'a> TraceMemoryController<'a> {
 
     /// Configure the FIFO operational mode.
     ///
+    /// This stops the capture, as the mode must not be changed otherwise.
+    ///
     /// # Args
     /// * `mode` - The desired operational mode of the FIFO.
     pub fn set_mode(&mut self, mode: Mode) -> Result<(), Error> {
+        self.disable_capture()?;
+        self.wait_until_ready()?;
         let mut mode_reg = EtfMode::load(self.component, self.interface)?;
         mode_reg.set_mode(mode as _);
         mode_reg.store(self.component, self.interface)?;
@@ -94,18 +98,47 @@ impl<'a> TraceMemoryController<'a> {
         }
     }
 
-    /// Read the current RAM read pointer.
-    pub fn read_pointer(&mut self) -> Result<u64, ArmError> {
-        let low = self.component.read_reg(self.interface, REGISTER_OFFSET_RRP)? as u64;
-        let high = self.component.read_reg(self.interface, REGISTER_OFFSET_RRPHI)? as u64;
-        Ok((high << 32) | low)
+    /// Wait until the capture has stopped, and everything is in the trace memory.
+    pub fn wait_until_ready(&mut self) -> Result<(), Error> {
+        self.wait_for_status(Status::ready)
     }
 
-    /// Read the current RAM write pointer.
-    pub fn write_pointer(&mut self) -> Result<u64, ArmError> {
-        let low = self.component.read_reg(self.interface, REGISTER_OFFSET_RWP)? as u64;
-        let high = self.component.read_reg(self.interface, REGISTER_OFFSET_RWPHI)? as u64;
-        Ok((high << 32) | low)
+    fn wait_for_status(&mut self, condition: impl Fn(&Status) -> bool) -> Result<(), Error> {
+        let start = Instant::now();
+        loop {
+            let status = Status::load(self.component, self.interface)?;
+            if condition(&status) {
+                return Ok(());
+            }
+            if start.elapsed() >= READY_TIMEOUT {
+                tracing::warn!("Timed out waiting for the TMC: {status:?}");
+                return Err(Error::Timeout);
+            }
+        }
+    }
+
+    /// Flush the trace sources and stop the capture, but keep it enabled.
+    ///
+    /// Only in this state does the RRD register return the captured data from the oldest to the
+    /// newest word, and then its sentinel. Disabling the capture loses that order.
+    pub fn flush_and_stop(&mut self) -> Result<(), Error> {
+        self.stop_on_flush(true)?;
+        self.manual_flush()?;
+        self.wait_until_ready()
+    }
+
+    /// Read out the trace memory after [`Self::flush_and_stop`], oldest word first.
+    pub fn drain(&mut self) -> Result<Vec<u8>, ArmError> {
+        // The sentinel ends the data. The size of the memory bounds a TMC that never returns it.
+        let words = self.fifo_size()? as usize / size_of::<u32>();
+        let mut data = Vec::new();
+        for _ in 0..words {
+            let Some(word) = self.read()? else {
+                break;
+            };
+            data.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(data)
     }
 
     /// Check if the FIFO is full.

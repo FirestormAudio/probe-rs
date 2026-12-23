@@ -41,10 +41,10 @@ pub(crate) fn debug_id_for_object<'data>(obj: &impl Object<'data>) -> Option<Deb
 /// formats (PE etc.) it falls back to `object::Object::relative_address_base()`.
 pub(crate) fn relative_address_base<'data>(obj: &impl Object<'data>) -> u64 {
     use object::read::ObjectSegment;
-    if let FileFlags::Elf { .. } = obj.flags() {
-        if let Some(first_segment) = obj.segments().next() {
-            return first_segment.address();
-        }
+    if let FileFlags::Elf { .. } = obj.flags()
+        && let Some(first_segment) = obj.segments().next()
+    {
+        return first_segment.address();
     }
     obj.relative_address_base()
 }
