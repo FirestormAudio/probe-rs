@@ -47,18 +47,10 @@ impl super::MemoryApType for AmbaApb2Apb3 {
         let base_register: BASE = probe.read_ap_register(self)?;
         let raw_base = u32::from(base_register);
 
-        if !base_register.present() {
-            let base_address = u64::from(raw_base & 0xFFFF_F000);
-
-            if base_address != 0 {
-                tracing::warn!(
-                    raw_base = format_args!("{raw_base:#010x}"),
-                    base_address = format_args!("{base_address:#010x}"),
-                    "Using raw APB-AP BASE value without ADIv5 present bit"
-                );
-                return Ok(base_address);
-            }
-
+        // The legacy format of ADIv5 has only the address, without a present bit. It marks an AP
+        // without debug entries with all ones.
+        let is_legacy = raw_base & 0xFFF == 0 && raw_base != 0;
+        if raw_base == 0xFFFF_FFFF || !(base_register.present() || is_legacy) {
             return Err(ArmError::Other("debug entry not present".to_string()));
         }
 

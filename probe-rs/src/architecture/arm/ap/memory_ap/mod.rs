@@ -123,7 +123,8 @@ pub trait MemoryApType:
     /// The base address of this AP which is used to then access all relative control registers.
     fn base_address<I: ApAccess>(&self, interface: &mut I) -> Result<u64, ArmError> {
         let base_register: BASE = interface.read_ap_register(self)?;
-        if !base_register.present() {
+        // The legacy format of ADIv5 marks an AP without debug entries with all ones.
+        if !base_register.present() || u32::from(base_register) == 0xFFFF_FFFF {
             return Err(ArmError::Other("debug entry not present".to_string()));
         }
 
